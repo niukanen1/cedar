@@ -203,8 +203,10 @@ function identitiesMatch(a: DatabaseIdentity, b: DatabaseIdentity): boolean {
 /**
  * Guards `cedar test api`'s destructive database reset by *identity*, not
  * just provider: refuses to run when the resolved test database is the same
- * database as `DATABASE_URL` — same host, port, and database name, or the
- * same sqlite file.
+ * database as `mainDatabaseUrl` — same host, port, and database name, or the
+ * same sqlite file. `mainDatabaseEnvVar` names which environment variable
+ * that URL came from, so the refusal says what to compare against when the
+ * URL isn't DATABASE_URL.
  *
  * This is deliberately the only check, rather than also requiring the
  * database's *name* to look test-like (e.g. containing "test" or "e2e"). A
@@ -230,6 +232,7 @@ export function checkTestDatabaseIdentity(
   testDatabaseUrl: string,
   mainDatabaseUrl: string | undefined,
   usedFallback: boolean,
+  mainDatabaseEnvVar = 'DATABASE_URL',
 ) {
   if (!mainDatabaseUrl) {
     if (usedFallback) {
@@ -239,9 +242,9 @@ export function checkTestDatabaseIdentity(
     const redactedTestUrl = redactDatabaseUrl(testDatabaseUrl)
     throw new Error(
       `TEST_DATABASE_URL (${redactedTestUrl}) is set, but there's no ` +
-        `DATABASE_URL to confirm it isn't the same database your app ` +
+        `${mainDatabaseEnvVar} to confirm it isn't the same database your app ` +
         `actually uses. Refusing to run a destructive reset without that ` +
-        `confirmation.\n\nSet DATABASE_URL (even to a placeholder) so ` +
+        `confirmation.\n\nSet ${mainDatabaseEnvVar} (even to a placeholder) so ` +
         `Cedar can verify TEST_DATABASE_URL points somewhere different.`,
     )
   }
@@ -258,7 +261,7 @@ export function checkTestDatabaseIdentity(
     const redactedTestUrl = redactDatabaseUrl(testDatabaseUrl)
     throw new Error(
       `TEST_DATABASE_URL (${redactedTestUrl}) points at the same database ` +
-        `as DATABASE_URL. Refusing to run a destructive reset against ` +
+        `as ${mainDatabaseEnvVar}. Refusing to run a destructive reset against ` +
         `your app's main database.\n\nSet TEST_DATABASE_URL to a ` +
         `dedicated test database.`,
     )

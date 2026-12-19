@@ -12,13 +12,22 @@ vi.mock('enquirer', () => ({
   },
 }))
 
-vi.mock('@cedarjs/project-config', () => ({
-  getPaths: () => ({
-    api: {
-      prismaConfig: 'project/api/prisma.config.ts',
-    },
-  }),
-}))
+vi.mock('@cedarjs/project-config', async () => {
+  // The real resolver, so these tests exercise the same parsing the test
+  // environment uses. It reads through the node:fs mock below, so the
+  // memfs fixtures are visible to it.
+  const { getPrismaDatasourceUrlEnvVar } =
+    await import('../../../../../project-config/src/prismaDatasourceUrl.js')
+
+  return {
+    getPaths: () => ({
+      api: {
+        prismaConfig: 'project/api/prisma.config.ts',
+      },
+    }),
+    getPrismaDatasourceUrlEnvVar,
+  }
+})
 
 beforeEach(() => {
   vol.reset()
@@ -188,6 +197,28 @@ describe('warnIfNonStandardDatasourceUrl', () => {
   })
 
   describe('when the datasource url uses a non-standard env var', () => {
+    it('says the env var is pointed at the test database for the reset', async () => {
+      vol.fromJSON({
+        'project/api/prisma.config.ts': `
+          export default defineConfig({
+            datasource: {
+              url: env('MY_DATABASE_URL'),
+            },
+          })
+        `,
+      })
+
+      vi.mocked(Enquirer.prompt).mockResolvedValue({ proceed: true })
+
+      await warnIfNonStandardDatasourceUrl()
+
+      expect(console.warn).toHaveBeenCalledWith(
+        expect.stringMatching(
+          /will point this env var at the test database for the reset/,
+        ),
+      )
+    })
+
     it('warns and prompts when using multi-line env() syntax', async () => {
       vol.fromJSON({
         'project/api/prisma.config.ts': `
@@ -396,6 +427,26 @@ describe('warnIfNonStandardDatasourceUrl', () => {
         expect(console.log).toHaveBeenCalledWith('Aborting.')
         expect(process.exit).toHaveBeenCalledWith(1)
       })
+    })
+  })
+
+  describe('when the datasource url cannot be determined', () => {
+    it('does not warn or prompt — the test environment refuses the reset instead', async () => {
+      vol.fromJSON({
+        'project/api/prisma.config.ts': `
+          export default defineConfig({
+            datasource: {
+              url: getDirectUrl(),
+            },
+          })
+        `,
+      })
+
+      await warnIfNonStandardDatasourceUrl()
+
+      expect(console.warn).not.toHaveBeenCalled()
+      expect(Enquirer.prompt).not.toHaveBeenCalled()
+      expect(process.exit).not.toHaveBeenCalled()
     })
   })
 })

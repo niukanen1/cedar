@@ -5,13 +5,19 @@ import path from 'node:path'
 import execa from 'execa'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { findLocalBin, getConfig, getPaths, getPrismaDatasourceProvider } =
-  vi.hoisted(() => ({
-    findLocalBin: vi.fn(),
-    getConfig: vi.fn(),
-    getPaths: vi.fn(),
-    getPrismaDatasourceProvider: vi.fn(),
-  }))
+const {
+  findLocalBin,
+  getConfig,
+  getPaths,
+  getPrismaDatasourceProvider,
+  getPrismaDatasourceUrlEnvVar,
+} = vi.hoisted(() => ({
+  findLocalBin: vi.fn(),
+  getConfig: vi.fn(),
+  getPaths: vi.fn(),
+  getPrismaDatasourceProvider: vi.fn(),
+  getPrismaDatasourceUrlEnvVar: vi.fn(),
+}))
 
 vi.mock('execa', () => ({
   default: Object.assign(vi.fn(), {
@@ -23,6 +29,7 @@ vi.mock('@cedarjs/project-config', () => ({
   getConfig,
   getPaths,
   getPrismaDatasourceProvider,
+  getPrismaDatasourceUrlEnvVar,
 }))
 
 vi.mock('@cedarjs/project-config/packageManager', () => ({
@@ -47,12 +54,19 @@ beforeEach(() => {
   getPaths.mockReset()
   getPrismaDatasourceProvider.mockReset()
   findLocalBin.mockReset()
+  getPrismaDatasourceUrlEnvVar.mockReset()
 
   getConfig.mockReturnValue({ test: { ...DEFAULT_TEST_CONFIG } })
   getPaths.mockReturnValue({
     base: '/app',
     generated: { base: '/app/.cedar' },
     api: { base: '/app/api' },
+  })
+  // The standard config by default: everything not explicitly overridden
+  // below behaves like a config whose datasource url reads DATABASE_URL.
+  getPrismaDatasourceUrlEnvVar.mockResolvedValue({
+    kind: 'env',
+    envVarName: 'DATABASE_URL',
   })
 
   delete process.env.SKIP_DB_PUSH
@@ -61,6 +75,7 @@ beforeEach(() => {
   delete process.env.CEDAR_APP_DATABASE_URL
   delete process.env.PRISMA_USER_CONSENT_FOR_DANGEROUS_AI_ACTION
   delete process.env.DATABASE_URL
+  delete process.env.DIRECT_DATABASE_URL
 })
 
 describe('setup', () => {
@@ -311,6 +326,117 @@ describe('setup', () => {
     expect(message.length).toBeLessThan(longOutput.length)
 
     vi.mocked(console.error).mockRestore()
+  })
+
+  it('passes the test database URL through the env var the datasource url reads', async () => {
+    // A Neon-style config: prisma.config's datasource.url reads
+    // DIRECT_DATABASE_URL, which the project's .env points at the app
+    // database. The reset command must receive the test database URL
+    // through that variable, or prisma resets the app database.
+    getPrismaDatasourceUrlEnvVar.mockResolvedValue({
+      kind: 'env',
+      envVarName: 'DIRECT_DATABASE_URL',
+    })
+    process.env.DATABASE_URL = 'postgres://host:5432/myapp'
+    process.env.DIRECT_DATABASE_URL = 'postgres://host:5432/myapp'
+    process.env.TEST_DATABASE_URL = 'postgres://host:5432/myapp_test'
+    getPrismaDatasourceProvider.mockResolvedValue('postgresql')
+    const CedarApiVitestEnvironment = await loadEnvironment()
+
+    await CedarApiVitestEnvironment.setup()
+
+    expect(execa.sync).toHaveBeenCalledTimes(1)
+    const [, , options] = vi.mocked(execa.sync).mock.calls[0]
+    expect(options?.env?.DIRECT_DATABASE_URL).toBe(
+      'postgres://host:5432/myapp_test',
+    )
+    expect(options?.env?.DATABASE_URL).toBe('postgres://host:5432/myapp_test')
+    // The override belongs to the reset command only; the worker's own
+    // process.env keeps the value loaded from .env.
+    expect(process.env.DIRECT_DATABASE_URL).toBe('postgres://host:5432/myapp')
+  })
+
+  it('marks the reset command env as already loaded so the nested cedar CLI cannot reload .env files', async () => {
+    // The reset runs `cedar prisma ...`, whose bootstrap loads .env files
+    // unless CEDAR_ENV_FILES_LOADED is set — and .env.NODE_ENV is loaded
+    // with override: true, which would replace the validated URL above.
+    getPrismaDatasourceUrlEnvVar.mockResolvedValue({
+      kind: 'env',
+      envVarName: 'DIRECT_DATABASE_URL',
+    })
+    process.env.DATABASE_URL = 'postgres://host:5432/myapp'
+    process.env.DIRECT_DATABASE_URL = 'postgres://host:5432/myapp'
+    process.env.TEST_DATABASE_URL = 'postgres://host:5432/myapp_test'
+    getPrismaDatasourceProvider.mockResolvedValue('postgresql')
+    const CedarApiVitestEnvironment = await loadEnvironment()
+
+    await CedarApiVitestEnvironment.setup()
+
+    const [, , options] = vi.mocked(execa.sync).mock.calls[0]
+    expect(options?.env?.CEDAR_ENV_FILES_LOADED).toBe('true')
+  })
+
+  it('refuses to reset when the datasource url env var cannot be determined', async () => {
+    getPrismaDatasourceUrlEnvVar.mockResolvedValue({
+      kind: 'unknown',
+      reason: 'datasource.url is not env("VAR") or process.env.VAR',
+    })
+    process.env.DATABASE_URL = 'postgres://host:5432/myapp'
+    process.env.TEST_DATABASE_URL = 'postgres://host:5432/myapp_test'
+    getPrismaDatasourceProvider.mockResolvedValue('postgresql')
+    const CedarApiVitestEnvironment = await loadEnvironment()
+
+    await expect(CedarApiVitestEnvironment.setup()).rejects.toThrow(
+      /Couldn't determine which environment variable/,
+    )
+    expect(execa.sync).not.toHaveBeenCalled()
+  })
+
+  it('skips the refusal entirely when SKIP_DB_PUSH is set, even for an undeterminable config', async () => {
+    getPrismaDatasourceUrlEnvVar.mockResolvedValue({ kind: 'unknown' })
+    process.env.SKIP_DB_PUSH = '1'
+    const CedarApiVitestEnvironment = await loadEnvironment()
+
+    await CedarApiVitestEnvironment.setup()
+
+    // The datasource resolution is only needed for the reset; a skipped
+    // reset must not refuse the run.
+    expect(getPrismaDatasourceUrlEnvVar).not.toHaveBeenCalled()
+    expect(execa.sync).not.toHaveBeenCalled()
+  })
+
+  it('refuses when the test database is the one the datasource variable originally pointed at', async () => {
+    // The pooled DATABASE_URL differs from the test URL, so the existing
+    // identity check passes — but the direct URL the reset would actually
+    // use through DIRECT_DATABASE_URL is the test database's twin.
+    getPrismaDatasourceUrlEnvVar.mockResolvedValue({
+      kind: 'env',
+      envVarName: 'DIRECT_DATABASE_URL',
+    })
+    process.env.DATABASE_URL = 'postgres://host:5432/myapp-pooled'
+    process.env.DIRECT_DATABASE_URL = 'postgres://host:5432/myapp_test'
+    process.env.TEST_DATABASE_URL = 'postgres://host:5432/myapp_test'
+    getPrismaDatasourceProvider.mockResolvedValue('postgresql')
+    const CedarApiVitestEnvironment = await loadEnvironment()
+
+    await expect(CedarApiVitestEnvironment.setup()).rejects.toThrow(
+      /points at the same database as DIRECT_DATABASE_URL/,
+    )
+    expect(execa.sync).not.toHaveBeenCalled()
+  })
+
+  it('does not resolve the datasource variable when there is no prisma config', async () => {
+    getPrismaDatasourceUrlEnvVar.mockResolvedValue({ kind: 'no-config' })
+    process.env.DATABASE_URL = 'postgres://host:5432/myapp'
+    process.env.TEST_DATABASE_URL = 'postgres://host:5432/myapp_test'
+    getPrismaDatasourceProvider.mockResolvedValue('postgresql')
+    const CedarApiVitestEnvironment = await loadEnvironment()
+
+    await CedarApiVitestEnvironment.setup()
+
+    expect(execa.sync).toHaveBeenCalledTimes(1)
+    const [, , options] = vi.mocked(execa.sync).mock.calls[0]
+    expect(options?.env?.DATABASE_URL).toBe('postgres://host:5432/myapp_test')
   })
 })
 

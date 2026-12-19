@@ -4,7 +4,11 @@ import { config as loadDotEnv } from 'dotenv-defaults'
 import execa from 'execa'
 import type { Environment } from 'vitest/runtime'
 
-import { getConfig, getPaths } from '@cedarjs/project-config'
+import {
+  getConfig,
+  getPaths,
+  getPrismaDatasourceUrlEnvVar,
+} from '@cedarjs/project-config'
 import {
   findLocalBin,
   getPackageManager,
@@ -87,6 +91,47 @@ const CedarApiVitestEnvironment: Environment = {
 
     const cedarPaths = getPaths()
 
+    // Prisma CLI commands connect through `datasource.url` in
+    // `api/prisma.config.*`, not through DATABASE_URL. When that url reads
+    // a different variable (a `cedar setup neon` project reads
+    // DIRECT_DATABASE_URL, for instance), the reset below has to override
+    // that variable too, or it would reset whatever database the variable
+    // points at — the app's. When the variable can't be determined the
+    // reset is refused instead: an unknown target is never a safe target.
+    const datasourceUrlEnvVar = await getPrismaDatasourceUrlEnvVar(
+      cedarPaths.api.prismaConfig,
+    )
+
+    if (datasourceUrlEnvVar.kind === 'unknown') {
+      throw new Error(
+        `Couldn't determine which environment variable prisma.config's ` +
+          `datasource.url reads (${datasourceUrlEnvVar.reason}), so the ` +
+          `test database reset is refused rather than pointed at an ` +
+          `unknown target.\n\n` +
+          `Prisma CLI commands connect through datasource.url, not ` +
+          `DATABASE_URL, so Cedar needs the variable name to route the ` +
+          `reset to the test database. Write the url as ` +
+          `env('DATABASE_URL') or process.env.DATABASE_URL — or as ` +
+          `env('VAR')/process.env.VAR for a custom variable, which Cedar ` +
+          `then points at the test database for the reset.`,
+      )
+    }
+
+    // The variable the reset command will actually connect through, when
+    // it isn't DATABASE_URL (which is overridden below regardless).
+    const datasourceEnvVarName =
+      datasourceUrlEnvVar.kind === 'env' &&
+      datasourceUrlEnvVar.envVarName !== 'DATABASE_URL'
+        ? datasourceUrlEnvVar.envVarName
+        : undefined
+
+    // Its original value, captured before any override: the test database
+    // has to be distinct from the database the reset would otherwise
+    // reach, not just from DATABASE_URL.
+    const originalDatasourceUrl = datasourceEnvVarName
+      ? process.env[datasourceEnvVarName]
+      : undefined
+
     // The app's real DATABASE_URL, captured before it's overwritten below.
     // `cedar test` (testHandler.ts) already overwrites its child process's
     // DATABASE_URL before this environment even starts, so it forwards the
@@ -122,9 +167,28 @@ const CedarApiVitestEnvironment: Environment = {
       usedFallback,
     )
 
+    // The reset connects through the datasource variable, so the test
+    // database also has to be distinct from the database that variable
+    // originally named — pooled DATABASE_URL and a direct URL can be two
+    // different doors into the same app database.
+    if (datasourceEnvVarName && originalDatasourceUrl) {
+      checkTestDatabaseIdentity(
+        process.env.DATABASE_URL,
+        originalDatasourceUrl,
+        usedFallback,
+        datasourceEnvVarName,
+      )
+    }
+
     console.log(
       `Setting up test database: ${redactDatabaseUrl(process.env.DATABASE_URL)}`,
     )
+
+    if (datasourceEnvVarName) {
+      console.log(
+        `Pointing ${datasourceEnvVarName} at the test database for the reset`,
+      )
+    }
 
     const command =
       process.env.TEST_DATABASE_STRATEGY === 'reset'
@@ -143,6 +207,23 @@ const CedarApiVitestEnvironment: Environment = {
       : [pm === 'pnpm' ? pm : 'npx', ['cedar', ...command]]
 
     const env = { ...process.env }
+
+    // The reset connects through the datasource variable, so the validated
+    // test database URL has to reach the command through that variable too.
+    // This override belongs to the reset command only — the worker's own
+    // process.env keeps the value loaded from the project's .env files,
+    // which the app's Prisma adapter (reading DATABASE_URL) relies on.
+    if (datasourceEnvVarName) {
+      env[datasourceEnvVarName] = process.env.DATABASE_URL
+    }
+
+    // The reset command is `cedar prisma …`, whose bootstrap loads the
+    // project's .env files again unless it sees this flag — and
+    // .env.NODE_ENV is loaded with override: true, which would replace the
+    // validated target set above. Everything the command needs is already
+    // in this environment.
+    env.CEDAR_ENV_FILES_LOADED = 'true'
+
     // Cedar only fills this in when the human/agent running the command
     // hasn't already set it themselves, and only once the target above has
     // been confirmed a dedicated test database — never the app's real
